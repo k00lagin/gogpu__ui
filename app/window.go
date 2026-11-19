@@ -132,6 +132,7 @@ type Window struct {
 	// mouseButtonsHeld tracks pressed mouse buttons to prevent cursor
 	// reset during drag operations (Frame.ResetCursor skipped while dragging).
 	mouseButtonsHeld event.ButtonState
+	overlayPress     overlay.Overlay // owns the mouse sequence through the last release
 
 	// windowSize tracks the last known window size in logical pixels.
 	windowSize geometry.Size
@@ -453,19 +454,37 @@ func (w *Window) HandleEvent(e event.Event) {
 
 	w.trackInputModality(e)
 
-	// ADR-031 pointer capture for a drag that started inside the top overlay's
-	// content (e.g. a slider in dialog.Content): deliver captured events
-	// before the overlay surface consumes them.
-	if w.deliverOverlayCapture(e) {
-		return
+	top := w.overlays.Top()
+	overlayOwnsMouse := false
+	if me, ok := e.(*event.MouseEvent); ok {
+		owner := w.overlayPress
+		overlayOwnsMouse = owner != nil
+		if me.MouseType == event.MouseRelease && me.Buttons == 0 {
+			w.overlayPress = nil
+		}
+		// Dismissing an overlay must not leave a release for the widget beneath it.
+		if owner != nil && owner != top {
+			return
+		}
+		if w.dispatchCapturedMouse(me, top) {
+			return
+		}
+		w.trackHover(me)
 	}
 
 	// Overlays get priority.
 	if w.overlays.HandleEvent(w.ctx, e) {
-		// Events consumed by an overlay never reach the root hover path below,
-		// yet overlay content widgets still need synthesized Enter/Leave and
-		// cursor updates.
-		w.updateOverlayHover(e)
+		if me, ok := e.(*event.MouseEvent); ok {
+			if me.MouseType == event.MousePress && me.Buttons != 0 {
+				w.overlayPress = top
+			}
+			if w.pp != nil {
+				w.syncCursor()
+			}
+		}
+		return
+	}
+	if overlayOwnsMouse {
 		return
 	}
 
@@ -477,30 +496,6 @@ func (w *Window) HandleEvent(e event.Event) {
 			w.syncManagerFocusToContext()
 			return
 		}
-	}
-
-	// ADR-031: Pointer capture — deliver mouse events directly to the
-	// captured widget, bypassing tree hit-testing, in the widget's own
-	// coordinates (see toCaptureSpace). This enables drag
-	// operations (slider, splitview, scrollbar, text selection) to work
-	// when the mouse moves outside the widget's bounds.
-	// Auto-releases on MouseRelease when all buttons are up.
-	if me, ok := e.(*event.MouseEvent); ok && w.capturedWidget != nil {
-		switch me.MouseType {
-		case event.MouseMove, event.MouseRelease, event.MousePress:
-			consumed := w.capturedWidget.Event(w.ctx, toCaptureSpace(w.capturedWidget, me))
-			// Auto-release when all mouse buttons are up (drag ended).
-			if me.MouseType == event.MouseRelease && me.Buttons == 0 {
-				w.capturedWidget = nil
-			}
-			if consumed {
-				return
-			}
-		}
-	}
-
-	if me, ok := e.(*event.MouseEvent); ok {
-		w.trackHover(me)
 	}
 
 	focusedBefore := w.ctx.FocusedWidget()
@@ -523,112 +518,29 @@ func (w *Window) HandleEvent(e event.Event) {
 	}
 }
 
-// deliverOverlayCapture delivers mouse events to a captured widget inside the
-// top overlay's content before the overlay stack sees them (ADR-031). The
-// modal overlay surface consumes mouse events, yet a drag that started inside
-// its content must keep receiving them; a capture outside the top overlay
-// keeps the overlay's priority (the modal barrier blocks background drags).
-// Reports whether the event was consumed.
-func (w *Window) deliverOverlayCapture(e event.Event) bool {
-	me, ok := e.(*event.MouseEvent)
-	if !ok || !w.captureInTopOverlay() {
+// dispatchCapturedMouse keeps drags inside the active input layer, even when
+// the pointer leaves the captured widget or moves over the popup's padding.
+func (w *Window) dispatchCapturedMouse(me *event.MouseEvent, top overlay.Overlay) bool {
+	captured := w.capturedWidget
+	if captured == nil {
 		return false
 	}
 	switch me.MouseType {
 	case event.MouseMove, event.MouseRelease, event.MousePress:
-		consumed := w.deliverCapturedMouse(me)
-		// Auto-release when all mouse buttons are up (drag ended).
-		if me.MouseType == event.MouseRelease && me.Buttons == 0 {
-			w.capturedWidget = nil
-		}
-		return consumed
 	default:
 		return false
 	}
-}
-
-// captureInTopOverlay reports whether the currently captured widget belongs to
-// the top overlay's tree.
-func (w *Window) captureInTopOverlay() bool {
-	if w.capturedWidget == nil || w.overlays == nil || w.overlays.Len() == 0 {
-		return false
+	if me.MouseType == event.MouseRelease && me.Buttons == 0 {
+		defer func() { w.capturedWidget = nil }()
 	}
-	top := w.overlays.Top()
-	return top != nil && widgetInSubtree(top, w.capturedWidget)
-}
-
-// widgetInSubtree reports whether target is root or one of its descendants.
-func widgetInSubtree(root, target widget.Widget) bool {
-	if root == nil || target == nil {
-		return false
-	}
-	if root == target {
-		return true
-	}
-	for _, child := range root.Children() {
-		if widgetInSubtree(child, target) {
-			return true
-		}
-	}
-	return false
-}
-
-// deliverCapturedMouse delivers a mouse event directly to the captured widget
-// (ADR-031), translating the position into the widget's parent coordinate
-// space when its ScreenOrigin is known. Capture bypasses the tree walk that
-// normally performs that translation.
-func (w *Window) deliverCapturedMouse(me *event.MouseEvent) bool {
-	ev := translateMouseToWidgetSpace(w.capturedWidget, me)
-	return w.capturedWidget.Event(w.ctx, ev)
-}
-
-// translateMouseToWidgetSpace converts a window-coordinate mouse event into the
-// coordinate space widget w's Event expects (the space its Bounds live in,
-// which is its parent's coordinate space). Widgets that have not been stamped
-// during a draw keep the original coordinates.
-//
-// The conversion mirrors the normal dispatch chain: a container subtracts its
-// Bounds().Min before passing an event to a child, so a widget's event
-// position is windowPosition - ScreenOrigin + Bounds().Min.
-func translateMouseToWidgetSpace(w widget.Widget, me *event.MouseEvent) *event.MouseEvent {
-	type spaceInfo interface {
-		ScreenOrigin() geometry.Point
-		IsScreenOriginValid() bool
-		Bounds() geometry.Rect
-	}
-	info, ok := w.(spaceInfo)
-	if !ok || !info.IsScreenOriginValid() {
-		return me
-	}
-	local := me.Position.Sub(info.ScreenOrigin()).Add(info.Bounds().Min)
-	if local == me.Position {
-		return me
-	}
-	translated := *me
-	translated.Position = local
-	return &translated
-}
-
-// updateOverlayHover keeps per-widget hover (MouseEnter/MouseLeave) and the
-// cursor in sync for mouse events an overlay consumed. overlayAwareHitTest
-// already targets the top overlay's content; the modal barrier keeps the
-// background from stealing hover.
-func (w *Window) updateOverlayHover(e event.Event) {
-	me, ok := e.(*event.MouseEvent)
-	if !ok {
-		return
-	}
-	switch me.MouseType {
-	case event.MouseMove:
-		if me.Buttons == 0 {
-			w.updateHover(me.Position, me.Buttons, me.Modifiers())
-			if w.pp != nil {
-				w.syncCursor()
+	if top != nil {
+		for ancestor := captured; ancestor != top; ancestor = parentOf(ancestor) {
+			if ancestor == nil {
+				return false
 			}
 		}
-	case event.MouseLeave:
-		w.clearHover(me.Buttons, me.Modifiers())
 	}
+	return captured.Event(w.ctx, toCaptureSpace(captured, me))
 }
 
 // blurOnOutsidePress clears focus when a press lands outside the focused
@@ -777,6 +689,7 @@ func (w *Window) HandleFocusChange(focused bool) {
 // PointerCancel. Captured widgets receive releases at an outside-window point
 // first so they can clear internal drag state without activating a control.
 func (w *Window) cancelPointerState() {
+	w.overlayPress = nil
 	// Window's zero value is valid for public no-op handlers such as
 	// HandleFocusChange. Pointer callbacks also share this cleanup path, so
 	// keep it safe before newWindow has installed a widget context.
@@ -1664,16 +1577,14 @@ func (w *Window) GestureArena() *gesture.Arena {
 // to filter recognizers based on their interactive region.
 func (w *Window) hitTestGestureAware(pos geometry.Point) []gesture.Recognizer {
 	var recognizers []gesture.Recognizer
-	if w.overlays != nil && w.overlays.Len() > 0 {
-		// While an overlay is open, pointer input belongs to the top overlay
-		// only: the overlay stack dispatches to it and blocks the root tree
-		// (modal barrier). Walking the root here would register background
-		// recognizers whose clicks fire behind the overlay, while content
-		// recognizers inside the overlay never joined the arena.
-		hitTestGestureRecursive(w.overlays.Top(), pos, &recognizers)
-		return recognizers
+	root := w.root
+	if top := w.overlays.Top(); top != nil {
+		root = top
+		if container, ok := top.(*overlay.Container); ok {
+			root = container.Content()
+		}
 	}
-	hitTestGestureRecursive(w.root, pos, &recognizers)
+	hitTestGestureRecursive(root, pos, &recognizers)
 	return recognizers
 }
 
@@ -1695,11 +1606,8 @@ func hitTestGestureRecursive(w widget.Widget, pos geometry.Point, out *[]gesture
 	}
 
 	// Check if the widget's ScreenBounds contains the position.
-	if sb, ok := w.(interface{ ScreenBounds() geometry.Rect }); ok {
-		bounds := sb.ScreenBounds()
-		if !bounds.Contains(pos) {
-			return
-		}
+	if !hitTestContains(w, pos) {
+		return
 	}
 
 	// Collect recognizers from GestureAware widgets.
