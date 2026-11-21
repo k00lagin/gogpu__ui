@@ -258,7 +258,9 @@ func New(opts ...Option) *Widget {
 			w.dragging = true
 		},
 		OnDragUpdate: func(details gesture.DragUpdateDetails) {
-			w.updateRatioFromDrag(details.LocalPosition)
+			// Match the SplitView-local drag start even outside widget bounds,
+			// where the gesture arena can be the only source of moves.
+			w.updateRatioFromDrag(details.GlobalPosition.Sub(w.ScreenOrigin()))
 		},
 		OnDragEnd: func(_ gesture.DragEndDetails) {
 			w.dragging = false
