@@ -121,7 +121,7 @@ func (w *Widget) Layout(_ widget.Context, constraints geometry.Constraints) geom
 	fontSize := lm.ButtonFontSize(w.cfg.size)
 	padX, padY := lm.ButtonPadding(w.cfg.size)
 
-	// Estimate text width: approximate at ~7px per character for medium font.
+	// Estimate text width: approximate at ~7px per rune for medium font.
 	text := w.cfg.ResolvedText()
 	textWidth := float32(utf8.RuneCountInString(text)) * fontSize * charWidthRatio
 

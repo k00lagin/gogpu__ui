@@ -655,6 +655,46 @@ func TestSurfaceWidget_ActionClick(t *testing.T) {
 	}
 }
 
+type compactDialogPainter struct{ DefaultPainter }
+
+func (compactDialogPainter) DialogPadding() float32      { return 16 }
+func (compactDialogPainter) DialogActionHeight() float32 { return 28 }
+
+func TestSurfaceWidget_ActionClickUsesPaintedRects(t *testing.T) {
+	clicked := false
+	w := New(
+		Title("Confirm"),
+		Actions(Action{Label: "Confirm Action", OnClick: func() { clicked = true }}),
+		PainterOpt(compactDialogPainter{}),
+	)
+	ctx := widget.NewContext()
+	ctx.SetWindowSize(geometry.Sz(800, 600))
+	om := &internalMockOverlayManager{}
+	ctx.SetOverlayManager(om)
+
+	w.Show(ctx)
+	s := w.surface
+	s.SetBounds(geometry.NewRect(0, 0, 800, 600))
+	canvas := &internalRecordingCanvas{}
+	s.Draw(ctx, canvas)
+
+	if len(s.lastActionRects) != 1 {
+		t.Fatalf("lastActionRects count = %d, want 1", len(s.lastActionRects))
+	}
+	if got := s.lastActionRects[0].Height(); got != 28 {
+		t.Fatalf("action rect height = %v, want 28", got)
+	}
+
+	center := s.lastActionRects[0].Center()
+	click := event.NewMouseEvent(event.MousePress, event.ButtonLeft, event.ButtonStateLeft,
+		center, center, event.ModNone)
+	s.Event(ctx, click)
+
+	if !clicked {
+		t.Error("clicking center of Draw-computed action rect should trigger OnClick")
+	}
+}
+
 func TestSurfaceWidget_Modal_ConsumesAllEvents(t *testing.T) {
 	w := New(Title("Test"))
 	ctx := widget.NewContext()
@@ -941,6 +981,7 @@ func TestSurfaceWidget_ForwardsKeyToContent(t *testing.T) {
 	w.Show(ctx)
 	s := w.surface
 	ctx.RequestFocus(content)
+	content.events = nil // Ignore FocusGained from setup.
 
 	key := event.NewKeyEvent(event.KeyPress, event.KeyA, 'a', event.ModNone)
 	if !s.Event(ctx, key) {
@@ -1074,6 +1115,7 @@ func TestSurfaceWidget_TabRespectsKeyGrabber(t *testing.T) {
 	w.Show(ctx)
 	s := w.surface
 	ctx.RequestFocus(grab)
+	grab.events = nil // Ignore FocusGained from setup.
 
 	tab := event.NewKeyEvent(event.KeyPress, event.KeyTab, 0, event.ModNone)
 	s.Event(ctx, tab)
@@ -1112,8 +1154,10 @@ func TestSurfaceWidget_TabIgnoresBackgroundKeyGrabber(t *testing.T) {
 	if ctx.FocusedWidget() != first {
 		t.Errorf("Tab did not move dialog focus to content: focused = %T, want first content focusable", ctx.FocusedWidget())
 	}
-	if len(backgroundGrab.events) != 0 {
-		t.Errorf("background KeyGrabber received %d events, want 0", len(backgroundGrab.events))
+	for _, ev := range backgroundGrab.events {
+		if _, ok := ev.(*event.FocusEvent); !ok {
+			t.Errorf("background KeyGrabber received %T, want only focus changes", ev)
+		}
 	}
 }
 
